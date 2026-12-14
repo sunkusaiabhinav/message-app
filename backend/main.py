@@ -18,19 +18,22 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, SecretStr, field_validator
 from pymongo import MongoClient
+from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
 # --------------------------------------------------
 # 1. MongoDB Configuration
 # --------------------------------------------------
 
-client: MongoClient[dict[str, Any]] = MongoClient(
+# MongoDB Configuration
+
+client: MongoClient = MongoClient(
     os.getenv("MONGO_URI", "mongodb://127.0.0.1:27017"),
     serverSelectionTimeoutMS=4000,
     connect=False,
 )
 
-db = client[os.getenv("MONGO_DB", "message_app")]
+db: Database = client[os.getenv("MONGO_DB", "message_app")]
 
 hasher = PasswordHasher()
 dummy_hash = hasher.hash(secrets.token_urlsafe(32))
