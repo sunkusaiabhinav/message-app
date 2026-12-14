@@ -4,9 +4,11 @@ import hashlib
 import os
 import re
 import secrets
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
@@ -22,7 +24,7 @@ from pymongo.errors import DuplicateKeyError, PyMongoError
 # 1. MongoDB Configuration
 # --------------------------------------------------
 
-client = MongoClient(
+client: MongoClient[dict[str, Any]] = MongoClient(
     os.getenv("MONGO_URI", "mongodb://127.0.0.1:27017"),
     serverSelectionTimeoutMS=4000,
     connect=False,
@@ -39,7 +41,7 @@ lifetime = 8 * 3600
 cookie = "chat_session"
 
 
-def now():
+def now() -> datetime:
     return datetime.now(UTC)
 
 
@@ -49,7 +51,7 @@ def now():
 
 
 @asynccontextmanager
-async def lifespan(app):
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     db.users.create_index("username", unique=True)
     db.sessions.create_index("expires_at", expireAfterSeconds=0)
     db.attempts.create_index("expires_at", expireAfterSeconds=0)
@@ -68,11 +70,13 @@ app = FastAPI(title="Message app", lifespan=lifespan)
 
 
 @app.middleware("http")
-async def protect(request: Request, call_next):
+async def protect(request: Request, call_next: Any) -> Response:
 
-    # Every POST request must include X-App: chat
     if request.method == "POST" and request.headers.get("X-App") != "chat":
-        return JSONResponse({"detail": "Missing X-App header."}, status_code=403)
+        return JSONResponse(
+            {"detail": "Missing X-App header."},
+            status_code=403,
+        )
 
     response = await call_next(request)
 
@@ -88,18 +92,26 @@ async def protect(request: Request, call_next):
 
 
 @app.exception_handler(RequestValidationError)
-async def invalid(request, error):
+async def invalid(
+    request: Request,
+    error: RequestValidationError,
+) -> JSONResponse:
 
     return JSONResponse(
-        {"detail": "Check the required fields and their lengths."}, status_code=422
+        {"detail": "Check the required fields and their lengths."},
+        status_code=422,
     )
 
 
 @app.exception_handler(PyMongoError)
-async def unavailable(request, error):
+async def unavailable(
+    request: Request,
+    error: PyMongoError,
+) -> JSONResponse:
 
     return JSONResponse(
-        {"detail": "Database unavailable. Please retry."}, status_code=503
+        {"detail": "Database unavailable. Please retry."},
+        status_code=503,
     )
 
 
@@ -114,8 +126,7 @@ class Username(BaseModel):
 
     @field_validator("username", mode="before")
     @classmethod
-    def normalize(cls, value):
-
+    def normalize(cls, value: Any) -> Any:
         return value.strip().lower() if isinstance(value, str) else value
 
 
@@ -134,8 +145,7 @@ class Signup(Credentials):
 
     @field_validator("name", "city", "country", mode="before")
     @classmethod
-    def clean(cls, value):
-
+    def clean(cls, value: Any) -> Any:
         return value.strip() if isinstance(value, str) else value
 
 
@@ -144,11 +154,18 @@ class Signup(Credentials):
 # --------------------------------------------------
 
 
-def limit(request, action, maximum):
+def limit(
+    request: Request,
+    action: str,
+    maximum: int,
+) -> None:
 
     stamp = now()
 
-    key = f"{action}:{request.client.host}:" f"{int(stamp.timestamp()) // 60}"
+    key = (
+        f"{action}:{request.client.host if request.client else 'unknown'}:"
+        f"{int(stamp.timestamp()) // 60}"
+    )
 
     row = db.attempts.find_one_and_update(
         {"_id": key},
@@ -160,8 +177,11 @@ def limit(request, action, maximum):
         return_document=True,
     )
 
-    if row["count"] > maximum:
-        raise HTTPException(429, "Too many requests. Try again in a minute.")
+    if row and row["count"] > maximum:
+        raise HTTPException(
+            429,
+            "Too many requests. Try again in a minute.",
+        )
 
 
 # --------------------------------------------------
@@ -170,7 +190,7 @@ def limit(request, action, maximum):
 
 
 @app.get("/api/available")
-def available(request: Request, username: str):
+def available(request: Request, username: str) -> dict[str, bool]:
 
     limit(request, "check", 90)
 
@@ -179,7 +199,8 @@ def available(request: Request, username: str):
 
     return {
         "available": db.users.find_one(
-            {"username": username.strip().lower()}, {"_id": 1}
+            {"username": username.strip().lower()},
+            {"_id": 1},
         )
         is None
     }
@@ -191,13 +212,16 @@ def available(request: Request, username: str):
 
 
 @app.post("/api/signup", status_code=201)
-def signup(data: Signup, request: Request, x_app: str = Header(..., alias="X-App")):
+def signup(
+    data: Signup,
+    request: Request,
+    x_app: str = Header(..., alias="X-App"),
+) -> dict[str, str]:
 
     limit(request, "signup", 8)
 
-    user = data.model_dump(exclude={"password"})
+    user: dict[str, Any] = data.model_dump(exclude={"password"})
 
-    # Hash password using Argon2
     user["password_hash"] = hasher.hash(data.password.get_secret_value())
 
     user["created_at"] = now()
@@ -206,7 +230,10 @@ def signup(data: Signup, request: Request, x_app: str = Header(..., alias="X-App
         db.users.insert_one(user)
 
     except DuplicateKeyError:
-        raise HTTPException(409, "Username taken. Choose another one.")
+        raise HTTPException(
+            409,
+            "Username taken. Choose another one.",
+        ) from None
 
     return {"username": data.username}
 
@@ -216,12 +243,11 @@ def signup(data: Signup, request: Request, x_app: str = Header(..., alias="X-App
 # --------------------------------------------------
 
 
-def digest(token):
-
+def digest(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def revoke(request):
+def revoke(request: Request) -> None:
 
     token = request.cookies.get(cookie)
 
@@ -240,33 +266,31 @@ def signin(
     request: Request,
     response: Response,
     x_app: str = Header(..., alias="X-App"),
-):
+) -> dict[str, str]:
 
     limit(request, "signin", 12)
 
     user = db.users.find_one({"username": data.username})
 
     try:
-
         hasher.verify(
             user["password_hash"] if user else dummy_hash,
             data.password.get_secret_value(),
         )
 
     except VerifyMismatchError:
-
         user = None
 
     if not user:
-        raise HTTPException(401, "Invalid username or password.")
+        raise HTTPException(
+            401,
+            "Invalid username or password.",
+        )
 
-    # Revoke previous session
     revoke(request)
 
-    # Generate a secure session token
     token = secrets.token_urlsafe(32)
 
-    # Store only the token digest
     db.sessions.insert_one(
         {
             "_id": digest(token),
@@ -275,7 +299,6 @@ def signin(
         }
     )
 
-    # Set HTTP-only authentication cookie
     response.set_cookie(
         cookie,
         token,
@@ -286,7 +309,10 @@ def signin(
         path="/",
     )
 
-    return {"name": user["name"], "username": user["username"]}
+    return {
+        "name": user["name"],
+        "username": user["username"],
+    }
 
 
 # --------------------------------------------------
@@ -295,22 +321,31 @@ def signin(
 
 
 @app.get("/api/me")
-def me(request: Request):
+def me(request: Request) -> dict[str, Any]:
 
     token = request.cookies.get(cookie, "")
 
-    session = db.sessions.find_one({"_id": digest(token), "expires_at": {"$gt": now()}})
+    session = db.sessions.find_one(
+        {
+            "_id": digest(token),
+            "expires_at": {"$gt": now()},
+        }
+    )
 
     if session:
 
         user = db.users.find_one(
-            {"_id": session["user_id"]}, {"_id": 0, "username": 1, "name": 1}
+            {"_id": session["user_id"]},
+            {"_id": 0, "username": 1, "name": 1},
         )
 
         if user:
             return user
 
-    raise HTTPException(401, "Please sign in again.")
+    raise HTTPException(
+        401,
+        "Please sign in again.",
+    )
 
 
 # --------------------------------------------------
@@ -320,13 +355,19 @@ def me(request: Request):
 
 @app.post("/api/logout")
 def logout(
-    request: Request, response: Response, x_app: str = Header(..., alias="X-App")
-):
+    request: Request,
+    response: Response,
+    x_app: str = Header(..., alias="X-App"),
+) -> dict[str, bool]:
 
     revoke(request)
 
     response.delete_cookie(
-        cookie, path="/", secure=secure, httponly=True, samesite="lax"
+        cookie,
+        path="/",
+        secure=secure,
+        httponly=True,
+        samesite="lax",
     )
 
     return {"signed_out": True}
@@ -339,5 +380,8 @@ def logout(
 dist = Path(__file__).resolve().parents[1] / "frontend" / "dist"
 
 if dist.is_dir():
-
-    app.mount("/", StaticFiles(directory=dist, html=True), name="react")
+    app.mount(
+        "/",
+        StaticFiles(directory=dist, html=True),
+        name="react",
+    )
